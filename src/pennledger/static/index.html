@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PennLedger — Local Small-Business Bookkeeping &amp; CPA Prep</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-mark">PL</div>
+      <div>
+        <h1>PennLedger</h1>
+        <p class="subtitle">Local-first bookkeeping, cash flow &amp; CPA prep (Multi-Bank CSV + Read-Only Mercury API) · Pennview Labs</p>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <label class="inline-field">Year
+        <select id="yearSelect">
+          <option value="">All Years</option>
+          <option value="2026" selected>2026</option>
+          <option value="2025">2025</option>
+          <option value="2024">2024</option>
+        </select>
+      </label>
+      <span id="healthBadge" class="badge badge-muted">Checking local status…</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" role="tab">1. Overview &amp; Cash Flow</button>
+    <button class="tab" data-tab="transactions" role="tab">2. Transactions &amp; Rules</button>
+    <button class="tab" data-tab="receipts" role="tab">3. Receipts (LocalScribe OCR)</button>
+    <button class="tab" data-tab="tax" role="tab">4. Tax, 1099-NEC &amp; CPA Export</button>
+  </nav>
+
+  <main class="container">
+    <div id="statusBanner" class="banner hidden" role="status"></div>
+
+    <!-- TAB 1: Overview & Cash Flow -->
+    <section id="panel-overview" class="panel active">
+      <div class="kpi-grid">
+        <div class="card kpi">
+          <span class="kpi-label">Total Cash (Mercury)</span>
+          <strong id="kpiCash" class="kpi-value">$0.00</strong>
+          <span id="kpiAccountsNote" class="kpi-note">0 synced accounts</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Gross Income</span>
+          <strong id="kpiIncome" class="kpi-value text-green">$0.00</strong>
+          <span class="kpi-note">Excludes transfers &amp; equity</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Deductible Expenses</span>
+          <strong id="kpiExpense" class="kpi-value">$0.00</strong>
+          <span id="kpiMealsNote" class="kpi-note">Includes 50% meals limit</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Net Profit</span>
+          <strong id="kpiNet" class="kpi-value">$0.00</strong>
+          <span id="kpiRunwayNote" class="kpi-note">Runway: —</span>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <h2>Monthly Profit &amp; Loss</h2>
+          <div id="monthlyTableWrap" class="table-wrap"></div>
+        </div>
+        <div class="card">
+          <h2>Mercury Read-Only Sync</h2>
+          <p class="muted">Connect a <strong>read-only</strong> Mercury API v1 token via <code>MERCURY_API_TOKEN_FILE</code> (<code>chmod 600</code>) or import CSVs on Tab 2. Non-GET requests are hard-blocked.</p>
+          <div class="form-row">
+            <label>Start Date <input id="syncStart" type="date" /></label>
+            <label>End Date <input id="syncEnd" type="date" /></label>
+          </div>
+          <button id="syncMercuryBtn" class="btn btn-primary" type="button">Sync Read-Only from Mercury</button>
+          <p id="uncategorizedNote" class="kpi-note mt-sm"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Transactions & Rules -->
+    <section id="panel-transactions" class="panel">
+      <div class="split-2">
+        <div class="card">
+          <h2>Import Bank CSV (Offline — Mercury / Chase / Relay / Amex / Any)</h2>
+          <form id="csvImportForm" class="stack-sm">
+            <input id="csvFileInput" type="file" accept=".csv,text/csv" required />
+            <div class="form-row">
+              <select id="csvBankFormat" aria-label="Bank CSV format">
+                <option value="auto" selected>Auto-detect Bank Format</option>
+                <option value="mercury">Mercury</option>
+                <option value="chase">Chase</option>
+                <option value="relay">Relay</option>
+                <option value="amex">American Express (Amex)</option>
+                <option value="bofa">Bank of America</option>
+                <option value="stripe">Stripe</option>
+                <option value="generic">Generic (Amount or Debit/Credit)</option>
+              </select>
+              <input id="csvAccountLabel" type="text" value="Checking Account" placeholder="Account label" />
+            </div>
+            <div class="form-row">
+              <label class="checkbox-label"><input id="csvInvertSign" type="checkbox" /> Invert sign (credit-card CSVs like Amex)</label>
+              <button class="btn btn-primary" type="submit">Import CSV</button>
+            </div>
+          </form>
+        </div>
+        <div class="card">
+          <h2>Vendor Auto-Tag Rule</h2>
+          <form id="ruleForm" class="stack-sm">
+            <div class="form-row">
+              <input id="rulePattern" type="text" placeholder="Substring e.g. Cloudflare, AWS, Jane Doe" required />
+              <select id="ruleCategory"></select>
+            </div>
+            <div class="form-row">
+              <label class="checkbox-label"><input id="rule1099" type="checkbox" /> Flag 1099-NEC eligible</label>
+              <button class="btn" type="submit">Save &amp; Apply Rule</button>
+            </div>
+          </form>
+          <div id="rulesList" class="chip-list mt-sm"></div>
+        </div>
+      </div>
+
+      <div class="card mt-md">
+        <div class="card-head">
+          <h2>Transactions Ledger</h2>
+          <input id="txSearch" type="search" placeholder="Search vendor, memo, notes…" />
+        </div>
+        <div id="txTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Receipts -->
+    <section id="panel-receipts" class="panel">
+      <div class="card">
+        <h2>Upload Receipt (100% Local OCR via LocalScribe)</h2>
+        <form id="receiptForm" class="form-row wrap">
+          <input id="receiptFile" type="file" accept=".png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp,.pdf" required />
+          <input id="receiptTitle" type="text" placeholder="Optional label" />
+          <select id="receiptEngine">
+            <option value="auto">Auto (Local LLM → Tesseract)</option>
+            <option value="tesseract">Tesseract Only (Offline CPU)</option>
+            <option value="vlm">Local Vision LLM Only</option>
+          </select>
+          <button class="btn btn-primary" type="submit">Upload &amp; Parse Receipt</button>
+        </form>
+      </div>
+      <div id="receiptsGrid" class="receipts-grid mt-md"></div>
+    </section>
+
+    <!-- TAB 4: Tax, 1099-NEC & CPA Export -->
+    <section id="panel-tax" class="panel">
+      <div class="card notice-card">
+        <strong>CPA-Prep Organizer Only:</strong> PennLedger is not a licensed CPA, tax preparer, or legal advisor. Review every category, deduction, 1099-NEC vendor, and estimated payment with your CPA before filing.
+      </div>
+      <div class="split-2 mt-md">
+        <div class="card">
+          <h2>Quarterly Estimated Tax (Schedule C)</h2>
+          <div class="form-row">
+            <label>Assumed Federal Effective Rate
+              <input id="fedRateInput" type="number" min="0" max="0.50" step="0.01" value="0.22" />
+            </label>
+            <label>State Tax Preset
+              <select id="statePresetSelect">
+                <option value="PA:0.0307" selected>PA — 3.07%</option>
+                <option value="None:0">No State Tax — 0%</option>
+                <option value="IL:0.0495">IL — 4.95%</option>
+                <option value="CO:0.0440">CO — 4.40%</option>
+                <option value="Custom:custom">Custom Rate…</option>
+              </select>
+            </label>
+            <label>State Rate (decimal)
+              <input id="stateRateInput" type="number" min="0" max="0.15" step="0.0001" value="0.0307" />
+            </label>
+            <button id="recalcTaxBtn" class="btn" type="button">Recalculate</button>
+          </div>
+          <div id="taxBreakdown" class="mt-sm"></div>
+        </div>
+        <div class="card">
+          <h2 id="watch1099Heading">1099-NEC Watchlist (Non-Card &gt;= $2,000)</h2>
+          <p class="muted">Excludes credit/debit card payouts (Form 1099-K). Federal threshold: $2,000 (2026+) / $600 (2025 &amp; earlier). Confirm state rules with your CPA.</p>
+          <div id="watch1099Wrap" class="table-wrap mt-sm"></div>
+        </div>
+      </div>
+      <div class="card mt-md">
+        <h2>Export CPA-Prep Package</h2>
+        <div class="form-row wrap">
+          <a id="exportCsvLink" class="btn" href="/api/export/transactions.csv" download>Download Safe CSV</a>
+          <a id="exportMdLink" class="btn" href="/api/export/cpa.md" download>Download Schedule C Markdown</a>
+          <a id="exportPdfLink" class="btn btn-primary" href="/api/export/cpa.pdf" download>Download CPA-Prep PDF</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

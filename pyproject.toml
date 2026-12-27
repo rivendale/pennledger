@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pennledger"
+version = "0.1.0"
+description = "Local-first small-business bookkeeping & CPA-prep organizer for Mercury Bank (read-only API + LocalScribe receipt OCR)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "httpx>=0.27",
+    "python-multipart>=0.0.9",
+    "pydantic>=2.6",
+    "PyMuPDF>=1.24",
+    "Pillow>=10.0",
+    "localscribe @ git+https://github.com/rivendale/localscribe.git@596e2a9dfe691eaee25ab48706b78e2d14d488cd",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+pennledger = "pennledger.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pennledger = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
