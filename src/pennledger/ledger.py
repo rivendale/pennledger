@@ -385,6 +385,10 @@ class LedgerStore:
             unmatched.append(n)
 
         # Pass 2: 1-to-1 cross-source reconciliation — exact-status pairs FIRST, then remaining leftovers.
+        # Only reconcile authoritative mercury_api <-> csv_import rows; never reconcile synthetic sources (e.g. demo_seed).
+        reconcilable = [n for n in unmatched if n["source"] in ("mercury_api", "csv_import")]
+        non_reconcilable = [n for n in unmatched if n["source"] not in ("mercury_api", "csv_import")]
+
         def _find_candidate(n: dict[str, Any], *, require_same_status: bool):
             opp_source = "csv_import" if n["source"] == "mercury_api" else "mercury_api"
             extra = "AND lower(status) = ?" if require_same_status else ""
@@ -434,7 +438,7 @@ class LedgerStore:
                 )
 
         still_unmatched: list[dict[str, Any]] = []
-        for n in unmatched:
+        for n in reconcilable:
             cand = _find_candidate(n, require_same_status=True)
             if cand is not None:
                 _reconcile_match(n, cand)
@@ -442,7 +446,7 @@ class LedgerStore:
             else:
                 still_unmatched.append(n)
 
-        to_insert: list[dict[str, Any]] = []
+        to_insert: list[dict[str, Any]] = list(non_reconcilable)
         for n in still_unmatched:
             cand = _find_candidate(n, require_same_status=False)
             if cand is not None:
@@ -533,6 +537,49 @@ class LedgerStore:
             out.append(d)
         return out
 
+    def _update_transaction_conn(
+        self,
+        conn: sqlite3.Connection,
+        tx_id: str,
+        *,
+        category: str,
+        contractor_1099_eligible: bool | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any] | None:
+        cur_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if not cur_row:
+            return None
+        cat_meta = self._category_meta(conn, category)
+        c_1099 = (
+            int(contractor_1099_eligible)
+            if contractor_1099_eligible is not None
+            else int(cat_meta["contractor_1099_eligible"])
+        )
+        new_notes = scrub_surrogates(notes)[:500] if notes is not None else cur_row["notes"]
+        conn.execute(
+            """
+            UPDATE transactions
+            SET category = ?, schedule_c_line = ?, deductible_pct = ?, is_transfer = ?,
+                is_owner_draw = ?, contractor_1099_eligible = ?, manually_categorized = 1, notes = ?
+            WHERE id = ?
+            """,
+            (
+                cat_meta["name"],
+                cat_meta["schedule_c_line"],
+                int(cat_meta["deductible_pct"]),
+                int(cat_meta["is_transfer"]),
+                int(cat_meta["is_owner_draw"]),
+                c_1099,
+                new_notes,
+                tx_id,
+            ),
+        )
+        updated = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        d = dict(updated)
+        for k in ("is_transfer", "is_owner_draw", "contractor_1099_eligible", "manually_categorized"):
+            d[k] = bool(d.get(k))
+        return d
+
     def update_transaction(
         self,
         tx_id: str,
@@ -542,22 +589,51 @@ class LedgerStore:
         notes: str | None = None,
     ) -> dict[str, Any] | None:
         with self._tx() as conn:
-            cur_row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
-            if not cur_row:
-                return None
-            cat_meta = self._category_meta(conn, category)
-            c_1099 = (
-                int(contractor_1099_eligible)
-                if contractor_1099_eligible is not None
-                else int(cat_meta["contractor_1099_eligible"])
+            return self._update_transaction_conn(
+                conn,
+                tx_id,
+                category=category,
+                contractor_1099_eligible=contractor_1099_eligible,
+                notes=notes,
             )
-            new_notes = scrub_surrogates(notes)[:500] if notes is not None else cur_row["notes"]
-            conn.execute(
+
+    def _add_rule_conn(
+        self,
+        conn: sqlite3.Connection,
+        pattern: str,
+        category: str,
+        *,
+        contractor_1099_eligible: bool = False,
+        apply_existing: bool = True,
+    ) -> dict[str, Any]:
+        clean_pat = scrub_surrogates(pattern).strip()[:120]
+        if len(clean_pat) < 2:
+            raise ValueError("Rule pattern must be at least 2 characters.")
+        cat_meta = self._category_meta(conn, category)
+        rid = uuid.uuid4().hex[:16]
+        now = _utc_now()
+        conn.execute(
+            """
+            INSERT INTO rules (id, pattern, category, contractor_1099_eligible, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(pattern) DO UPDATE SET
+                category = excluded.category,
+                contractor_1099_eligible = excluded.contractor_1099_eligible
+            """,
+            (rid, clean_pat, cat_meta["name"], int(contractor_1099_eligible), now),
+        )
+        row = conn.execute("SELECT * FROM rules WHERE pattern = ?", (clean_pat,)).fetchone()
+        applied = 0
+        if apply_existing:
+            like = f"%{clean_pat.lower()}%"
+            c_1099 = int(bool(contractor_1099_eligible) or bool(cat_meta["contractor_1099_eligible"]))
+            cur = conn.execute(
                 """
                 UPDATE transactions
                 SET category = ?, schedule_c_line = ?, deductible_pct = ?, is_transfer = ?,
-                    is_owner_draw = ?, contractor_1099_eligible = ?, manually_categorized = 1, notes = ?
-                WHERE id = ?
+                    is_owner_draw = ?, contractor_1099_eligible = ?
+                WHERE manually_categorized = 0
+                  AND (lower(counterparty) LIKE ? OR lower(description) LIKE ?)
                 """,
                 (
                     cat_meta["name"],
@@ -566,63 +642,25 @@ class LedgerStore:
                     int(cat_meta["is_transfer"]),
                     int(cat_meta["is_owner_draw"]),
                     c_1099,
-                    new_notes,
-                    tx_id,
+                    like,
+                    like,
                 ),
             )
-            updated = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
-            d = dict(updated)
-            for k in ("is_transfer", "is_owner_draw", "contractor_1099_eligible", "manually_categorized"):
-                d[k] = bool(d.get(k))
-            return d
-
-    def add_rule(self, pattern: str, category: str, *, contractor_1099_eligible: bool = False, apply_existing: bool = True) -> dict[str, Any]:
-        clean_pat = scrub_surrogates(pattern).strip()[:120]
-        if len(clean_pat) < 2:
-            raise ValueError("Rule pattern must be at least 2 characters.")
-        with self._tx() as conn:
-            cat_meta = self._category_meta(conn, category)
-            rid = uuid.uuid4().hex[:16]
-            now = _utc_now()
-            conn.execute(
-                """
-                INSERT INTO rules (id, pattern, category, contractor_1099_eligible, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(pattern) DO UPDATE SET
-                    category = excluded.category,
-                    contractor_1099_eligible = excluded.contractor_1099_eligible
-                """,
-                (rid, clean_pat, cat_meta["name"], int(contractor_1099_eligible), now),
-            )
-            row = conn.execute("SELECT * FROM rules WHERE pattern = ?", (clean_pat,)).fetchone()
-            applied = 0
-            if apply_existing:
-                like = f"%{clean_pat.lower()}%"
-                c_1099 = int(bool(contractor_1099_eligible) or bool(cat_meta["contractor_1099_eligible"]))
-                cur = conn.execute(
-                    """
-                    UPDATE transactions
-                    SET category = ?, schedule_c_line = ?, deductible_pct = ?, is_transfer = ?,
-                        is_owner_draw = ?, contractor_1099_eligible = ?
-                    WHERE manually_categorized = 0
-                      AND (lower(counterparty) LIKE ? OR lower(description) LIKE ?)
-                    """,
-                    (
-                        cat_meta["name"],
-                        cat_meta["schedule_c_line"],
-                        int(cat_meta["deductible_pct"]),
-                        int(cat_meta["is_transfer"]),
-                        int(cat_meta["is_owner_draw"]),
-                        c_1099,
-                        like,
-                        like,
-                    ),
-                )
-                applied = cur.rowcount
+            applied = cur.rowcount
         out = dict(row)
         out["contractor_1099_eligible"] = bool(out["contractor_1099_eligible"])
         out["applied_count"] = applied
         return out
+
+    def add_rule(self, pattern: str, category: str, *, contractor_1099_eligible: bool = False, apply_existing: bool = True) -> dict[str, Any]:
+        with self._tx() as conn:
+            return self._add_rule_conn(
+                conn,
+                pattern,
+                category,
+                contractor_1099_eligible=contractor_1099_eligible,
+                apply_existing=apply_existing,
+            )
 
     def list_rules(self) -> list[dict[str, Any]]:
         with self._connect() as conn:

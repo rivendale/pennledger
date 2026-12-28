@@ -135,4 +135,99 @@ def test_demo_seed_refuses_populated_ledger_without_mutation(tmp_path):
     rules = store.list_rules()
     assert len(rules) == 1
     assert rules[0]["category"] == "Owner Draw"
-    assert rules[0]["contractor_1099_eligible"] == 0
+    assert rules[0]["contractor_1099_eligible"] is False
+
+
+def test_demo_seed_isolated_409_guards(tmp_path: Path) -> None:
+    from pennledger.ledger import LedgerStore
+
+    # 1) Rule-only collision on same pattern ("Jordan Rivera") with different category/1099 flag
+    dir_rule = tmp_path / "rule_only"
+    s_rule = LedgerStore(dir_rule)
+    s_rule.add_rule("Jordan Rivera", "Owner Draw", contractor_1099_eligible=False, apply_existing=False)
+    c_rule = TestClient(create_app(data_dir=dir_rule, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_rule.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    assert s_rule.list_rules()[0]["category"] == "Owner Draw"
+    assert s_rule.list_rules()[0]["contractor_1099_eligible"] is False
+    assert s_rule.list_transactions() == []
+
+    # 2) Rule-only collision where category matches but contractor_1099_eligible differs
+    dir_flag = tmp_path / "rule_flag"
+    s_flag = LedgerStore(dir_flag)
+    s_flag.add_rule("Jordan Rivera", "Contractor Services", contractor_1099_eligible=False, apply_existing=False)
+    c_flag = TestClient(create_app(data_dir=dir_flag, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_flag.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    assert s_flag.list_rules()[0]["contractor_1099_eligible"] is False
+
+    # 3) Account-only populated ledger
+    dir_acct = tmp_path / "acct_only"
+    s_acct = LedgerStore(dir_acct)
+    s_acct.upsert_accounts([{
+        "mercury_id": "real_checking_only",
+        "name": "Real Checking",
+        "account_type": "checking",
+        "status": "active",
+        "current_balance_cents": 100_000,
+        "available_balance_cents": 100_000,
+        "last4": "1111",
+    }])
+    c_acct = TestClient(create_app(data_dir=dir_acct, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_acct.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    assert len(s_acct.list_accounts()) == 1
+    assert s_acct.list_accounts()[0]["mercury_id"] == "real_checking_only"
+
+    # 4) Receipt-only populated ledger
+    dir_rec = tmp_path / "rec_only"
+    s_rec = LedgerStore(dir_rec)
+    s_rec.add_receipt(
+        receipt_id="0123456789abcdef",
+        title="Hardware Receipt",
+        original_filename="rec.png",
+        image_relpath="receipts/0123456789abcdef/rec.png",
+        ocr_text="TOTAL $12.34",
+        ocr_engine="stub",
+        ocr_notes="",
+    )
+    c_rec = TestClient(create_app(data_dir=dir_rec, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_rec.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    assert len(s_rec.list_receipts()) == 1
+    assert s_rec.list_transactions() == []
+
+
+def test_demo_seed_source_excluded_from_cross_source_reconciliation(tmp_path: Path) -> None:
+    from pennledger.ledger import LedgerStore
+
+    store = LedgerStore(tmp_path / "recon")
+    store.upsert_transactions([{
+        "mercury_id": "real_api_tx_1",
+        "account_mercury_id": "real_acct",
+        "posted_at": "2026-02-05",
+        "amount_cents": -125_000,
+        "counterparty": "Jordan Rivera",
+        "description": "Original API description",
+        "payment_method": "ach",
+        "status": "sent",
+        "source": "mercury_api",
+    }])
+    store.update_transaction(store.list_transactions()[0]["id"], category="Owner Draw")
+
+    # Even if demo_seed rows are passed directly to upsert_transactions, Pass 2 must NOT merge them into mercury_api.
+    res = store.upsert_transactions([{
+        "mercury_id": "demo_acme_tx_04",
+        "account_mercury_id": "demo_acme_checking",
+        "posted_at": "2026-02-05",
+        "amount_cents": -125_000,
+        "counterparty": "Jordan Rivera",
+        "description": "Synthetic demo description",
+        "payment_method": "ach",
+        "status": "sent",
+        "source": "demo_seed",
+    }])
+    assert res == {"inserted": 1, "updated": 0}
+    txs = {t["mercury_id"]: t for t in store.list_transactions()}
+    assert len(txs) == 2
+    assert txs["real_api_tx_1"]["source"] == "mercury_api"
+    assert txs["real_api_tx_1"]["csv_id"] is None
+    assert txs["real_api_tx_1"]["category"] == "Owner Draw"
+    assert txs["real_api_tx_1"]["description"] == "Original API description"
+    assert txs["demo_acme_tx_04"]["source"] == "demo_seed"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pennledger.ledger import LedgerStore
+from pennledger.ledger import LedgerStore, _utc_now
 
 DEMO_BUSINESS_NAME = "Acme Design Studio"
 
@@ -156,42 +156,51 @@ class DemoSeedConflictError(ValueError):
     """Raised when demo seeding is attempted against a ledger containing non-demo records."""
 
 
-def _assert_demo_safe_conn(store: LedgerStore) -> None:
-    """Atomically verify the ledger contains no non-demo accounts, transactions, rules, or receipts."""
+def _assert_demo_safe_conn(conn) -> None:
+    """Verify inside an active BEGIN IMMEDIATE transaction that no non-demo records exist."""
     demo_mid = DEMO_ACCOUNT["mercury_id"]
     demo_tx_mids = tuple(tx["external_id"] for tx in DEMO_TRANSACTIONS)
-    demo_patterns = tuple(r["pattern"] for r in DEMO_RULES)
     tx_placeholders = ",".join("?" for _ in demo_tx_mids)
-    rule_placeholders = ",".join("?" for _ in demo_patterns)
-    with store._tx() as conn:
-        non_demo_accounts = conn.execute(
-            "SELECT COUNT(*) FROM accounts WHERE mercury_id != ?",
-            (demo_mid,),
-        ).fetchone()[0]
-        non_demo_txs = conn.execute(
-            f"SELECT COUNT(*) FROM transactions WHERE mercury_id NOT IN ({tx_placeholders}) OR source != 'demo_seed'",
-            demo_tx_mids,
-        ).fetchone()[0]
-        non_demo_rules = conn.execute(
-            f"SELECT COUNT(*) FROM rules WHERE pattern NOT IN ({rule_placeholders})",
-            demo_patterns,
-        ).fetchone()[0]
-        receipts_count = conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]
-        if non_demo_accounts or non_demo_txs or non_demo_rules or receipts_count:
-            raise DemoSeedConflictError(
-                "Sample business can only be loaded into an empty ledger (or one containing only sample data). "
-                "Existing accounts, transactions, rules, or receipts were left untouched."
-            )
+    expected_rules = {
+        (r["pattern"], r["category"], int(bool(r["contractor_1099_eligible"])))
+        for r in DEMO_RULES
+    }
+
+    non_demo_accounts = conn.execute(
+        "SELECT COUNT(*) FROM accounts WHERE mercury_id IS NOT ?",
+        (demo_mid,),
+    ).fetchone()[0]
+    non_demo_txs = conn.execute(
+        f"""
+        SELECT COUNT(*) FROM transactions
+        WHERE mercury_id IS NULL
+           OR mercury_id NOT IN ({tx_placeholders})
+           OR source IS NOT 'demo_seed'
+        """,
+        demo_tx_mids,
+    ).fetchone()[0]
+    existing_rules = conn.execute(
+        "SELECT pattern, category, contractor_1099_eligible FROM rules"
+    ).fetchall()
+    non_demo_rules = any(
+        (row["pattern"], row["category"], int(bool(row["contractor_1099_eligible"]))) not in expected_rules
+        for row in existing_rules
+    )
+    receipts_count = conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]
+    if non_demo_accounts or non_demo_txs or non_demo_rules or receipts_count:
+        raise DemoSeedConflictError(
+            "Sample business can only be loaded into an empty ledger (or one containing only sample data). "
+            "Existing accounts, transactions, rules, or receipts were left untouched."
+        )
 
 
 def seed_demo_business(store: LedgerStore) -> dict[str, Any]:
-    """Idempotently seed synthetic sample business transactions and auto-tag rules.
+    """Atomically and idempotently seed synthetic sample business data in one BEGIN IMMEDIATE transaction.
 
     Refuses (DemoSeedConflictError -> HTTP 409) when the active ledger contains any non-demo data,
-    so real accounts, Mercury transactions, CSV imports, rules, and balances are never modified.
+    so real accounts, Mercury transactions, CSV imports, rules, receipts, and balances are never modified.
     """
-    _assert_demo_safe_conn(store)
-    store.upsert_accounts([DEMO_ACCOUNT])
+    now = _utc_now()
     tx_items = [
         {
             "mercury_id": tx["external_id"],
@@ -206,24 +215,31 @@ def seed_demo_business(store: LedgerStore) -> dict[str, Any]:
         }
         for tx in DEMO_TRANSACTIONS
     ]
-    counts = store.upsert_transactions(tx_items)
-
-    # Re-check non-demo rows atomically inside the upsert path so rules & categories cannot touch real records.
-    rules_applied = 0
-    for rule in DEMO_RULES:
-        saved = store.add_rule(
-            rule["pattern"],
-            rule["category"],
-            contractor_1099_eligible=rule["contractor_1099_eligible"],
-            apply_existing=True,
-        )
-        rules_applied += int(saved.get("applied_count") or 0)
-
     desired_by_mid = {tx["external_id"]: tx["category"] for tx in DEMO_TRANSACTIONS if tx.get("category")}
-    for existing in store.list_transactions():
-        desired = desired_by_mid.get(existing["mercury_id"])
-        if desired and existing["category"] == "Uncategorized" and not existing["manually_categorized"]:
-            store.update_transaction(existing["id"], category=desired)
+
+    with store._tx() as conn:
+        _assert_demo_safe_conn(conn)
+        store._upsert_accounts_conn(conn, [DEMO_ACCOUNT], now)
+        counts = store._upsert_transactions_conn(conn, tx_items, now)
+
+        rules_applied = 0
+        for rule in DEMO_RULES:
+            saved = store._add_rule_conn(
+                conn,
+                rule["pattern"],
+                rule["category"],
+                contractor_1099_eligible=rule["contractor_1099_eligible"],
+                apply_existing=True,
+            )
+            rules_applied += int(saved.get("applied_count") or 0)
+
+        rows = conn.execute(
+            "SELECT id, mercury_id, category, manually_categorized FROM transactions WHERE source = 'demo_seed'"
+        ).fetchall()
+        for existing in rows:
+            desired = desired_by_mid.get(existing["mercury_id"])
+            if desired and existing["category"] == "Uncategorized" and not existing["manually_categorized"]:
+                store._update_transaction_conn(conn, existing["id"], category=desired)
 
     return {
         "ok": True,
