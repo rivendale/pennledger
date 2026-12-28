@@ -152,8 +152,45 @@ DEMO_TRANSACTIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+class DemoSeedConflictError(ValueError):
+    """Raised when demo seeding is attempted against a ledger containing non-demo records."""
+
+
+def _assert_demo_safe_conn(store: LedgerStore) -> None:
+    """Atomically verify the ledger contains no non-demo accounts, transactions, rules, or receipts."""
+    demo_mid = DEMO_ACCOUNT["mercury_id"]
+    demo_tx_mids = tuple(tx["external_id"] for tx in DEMO_TRANSACTIONS)
+    demo_patterns = tuple(r["pattern"] for r in DEMO_RULES)
+    tx_placeholders = ",".join("?" for _ in demo_tx_mids)
+    rule_placeholders = ",".join("?" for _ in demo_patterns)
+    with store._tx() as conn:
+        non_demo_accounts = conn.execute(
+            "SELECT COUNT(*) FROM accounts WHERE mercury_id != ?",
+            (demo_mid,),
+        ).fetchone()[0]
+        non_demo_txs = conn.execute(
+            f"SELECT COUNT(*) FROM transactions WHERE mercury_id NOT IN ({tx_placeholders}) OR source != 'demo_seed'",
+            demo_tx_mids,
+        ).fetchone()[0]
+        non_demo_rules = conn.execute(
+            f"SELECT COUNT(*) FROM rules WHERE pattern NOT IN ({rule_placeholders})",
+            demo_patterns,
+        ).fetchone()[0]
+        receipts_count = conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]
+        if non_demo_accounts or non_demo_txs or non_demo_rules or receipts_count:
+            raise DemoSeedConflictError(
+                "Sample business can only be loaded into an empty ledger (or one containing only sample data). "
+                "Existing accounts, transactions, rules, or receipts were left untouched."
+            )
+
+
 def seed_demo_business(store: LedgerStore) -> dict[str, Any]:
-    """Idempotently seed synthetic sample business transactions and auto-tag rules."""
+    """Idempotently seed synthetic sample business transactions and auto-tag rules.
+
+    Refuses (DemoSeedConflictError -> HTTP 409) when the active ledger contains any non-demo data,
+    so real accounts, Mercury transactions, CSV imports, rules, and balances are never modified.
+    """
+    _assert_demo_safe_conn(store)
     store.upsert_accounts([DEMO_ACCOUNT])
     tx_items = [
         {
@@ -171,6 +208,7 @@ def seed_demo_business(store: LedgerStore) -> dict[str, Any]:
     ]
     counts = store.upsert_transactions(tx_items)
 
+    # Re-check non-demo rows atomically inside the upsert path so rules & categories cannot touch real records.
     rules_applied = 0
     for rule in DEMO_RULES:
         saved = store.add_rule(

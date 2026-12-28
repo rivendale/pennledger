@@ -92,3 +92,47 @@ def test_social_preview_image_and_version_and_ui_hook() -> None:
     assert 'id="loadDemoBtn"' in html
     assert "Load Sample Business" in html
     assert "/api/demo/seed" in js
+
+
+def test_demo_seed_refuses_populated_ledger_without_mutation(tmp_path):
+    from fastapi.testclient import TestClient
+    from pennledger.app import create_app
+    from pennledger.ledger import LedgerStore
+
+    store = LedgerStore(tmp_path / "vault")
+    store.upsert_accounts([{
+        "mercury_id": "real_checking_1",
+        "name": "Real Checking",
+        "account_type": "checking",
+        "status": "active",
+        "current_balance_cents": 500_000,
+        "available_balance_cents": 500_000,
+        "last4": "9999",
+    }])
+    store.upsert_transactions([{
+        "mercury_id": "real_tx_1",
+        "account_mercury_id": "real_checking_1",
+        "posted_at": "2026-02-05",
+        "amount_cents": -125_000,
+        "counterparty": "Jordan Rivera",
+        "description": "UX prototyping milestone 1",
+        "payment_method": "ach",
+        "status": "sent",
+        "source": "mercury_api",
+    }])
+    real_tx = store.list_transactions()[0]
+    store.update_transaction(real_tx["id"], category="Owner Draw")
+    store.add_rule("Jordan Rivera", "Owner Draw", contractor_1099_eligible=False, apply_existing=False)
+
+    app = create_app(data_dir=tmp_path / "vault")
+    client = TestClient(app, base_url="http://127.0.0.1:8770")
+    resp = client.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"})
+    assert resp.status_code == 409
+    txs = store.list_transactions()
+    assert len(txs) == 1
+    assert txs[0]["mercury_id"] == "real_tx_1"
+    assert txs[0]["category"] == "Owner Draw"
+    rules = store.list_rules()
+    assert len(rules) == 1
+    assert rules[0]["category"] == "Owner Draw"
+    assert rules[0]["contractor_1099_eligible"] == 0
