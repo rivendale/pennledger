@@ -183,7 +183,7 @@ def _assert_demo_safe_conn(conn) -> None:
         "SELECT pattern, category, contractor_1099_eligible FROM rules"
     ).fetchall()
     non_demo_rules = any(
-        (row["pattern"], row["category"], int(bool(row["contractor_1099_eligible"]))) not in expected_rules
+        (row["pattern"], row["category"], row["contractor_1099_eligible"]) not in expected_rules
         for row in existing_rules
     )
     receipts_count = conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]

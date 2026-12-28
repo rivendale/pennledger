@@ -159,6 +159,45 @@ def test_demo_seed_isolated_409_guards(tmp_path: Path) -> None:
     assert c_flag.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
     assert s_flag.list_rules()[0]["contractor_1099_eligible"] is False
 
+    # 2b) Rule-only collision where 1099 flag matches but category differs
+    dir_cat = tmp_path / "rule_cat"
+    s_cat = LedgerStore(dir_cat)
+    s_cat.add_rule("Jordan Rivera", "Owner Draw", contractor_1099_eligible=True, apply_existing=False)
+    c_cat = TestClient(create_app(data_dir=dir_cat, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_cat.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    assert s_cat.list_rules()[0]["category"] == "Owner Draw"
+    assert s_cat.list_rules()[0]["contractor_1099_eligible"] is True
+
+    # 2c) Rule-only collision with non-canonical stored integer flag (2 != 1)
+    dir_int = tmp_path / "rule_int"
+    s_int = LedgerStore(dir_int)
+    s_int.add_rule("Jordan Rivera", "Contractor Services", contractor_1099_eligible=True, apply_existing=False)
+    with s_int._tx() as conn:
+        conn.execute("UPDATE rules SET contractor_1099_eligible = 2 WHERE pattern = ?", ("Jordan Rivera",))
+    c_int = TestClient(create_app(data_dir=dir_int, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_int.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    with s_int._connect() as conn:
+        assert conn.execute("SELECT contractor_1099_eligible FROM rules WHERE pattern = ?", ("Jordan Rivera",)).fetchone()[0] == 2
+
+    # 2d) Transaction-only populated ledger
+    dir_tx = tmp_path / "tx_only"
+    s_tx = LedgerStore(dir_tx)
+    s_tx.upsert_transactions([{
+        "mercury_id": "solo_real_tx_1",
+        "account_mercury_id": "solo_acct",
+        "posted_at": "2026-02-05",
+        "amount_cents": -50_000,
+        "counterparty": "Acme Vendor",
+        "description": "Real solo tx",
+        "payment_method": "ach",
+        "status": "sent",
+        "source": "mercury_api",
+    }])
+    c_tx = TestClient(create_app(data_dir=dir_tx, llm_url="http://127.0.0.1:1"), base_url="http://127.0.0.1:8770")
+    assert c_tx.post("/api/demo/seed", headers={"Origin": "http://127.0.0.1:8770"}).status_code == 409
+    assert len(s_tx.list_transactions()) == 1
+    assert s_tx.list_transactions()[0]["mercury_id"] == "solo_real_tx_1"
+
     # 3) Account-only populated ledger
     dir_acct = tmp_path / "acct_only"
     s_acct = LedgerStore(dir_acct)
@@ -231,3 +270,19 @@ def test_demo_seed_source_excluded_from_cross_source_reconciliation(tmp_path: Pa
     assert txs["real_api_tx_1"]["category"] == "Owner Draw"
     assert txs["real_api_tx_1"]["description"] == "Original API description"
     assert txs["demo_acme_tx_04"]["source"] == "demo_seed"
+
+    # Pass 1 exact-ID collision: a cross-source row sharing a demo mercury_id must raise instead of overwriting.
+    import pytest
+    with pytest.raises(ValueError, match="Cross-source mercury_id collision"):
+        store.upsert_transactions([{
+            "mercury_id": "demo_acme_tx_04",
+            "account_mercury_id": "real_acct",
+            "posted_at": "2026-02-05",
+            "amount_cents": -12_345,
+            "counterparty": "Real Import",
+            "description": "Imported collision",
+            "payment_method": "ach",
+            "status": "sent",
+            "source": "csv_import",
+        }])
+    assert {t["mercury_id"]: t for t in store.list_transactions()}["demo_acme_tx_04"]["amount_cents"] == -125_000

@@ -346,6 +346,10 @@ class LedgerStore:
                 (n["mid"],),
             ).fetchone()
             if existing:
+                if (existing["source"] == "demo_seed" or n["source"] == "demo_seed") and existing["source"] != n["source"]:
+                    raise ValueError(
+                        f"Cross-source mercury_id collision on {n['mid']!r} between {existing['source']!r} and {n['source']!r}; refusing overwrite."
+                    )
                 claimed_ids.add(existing["id"])
                 if n["source"] == "csv_import" and existing["source"] == "mercury_api":
                     conn.execute(
