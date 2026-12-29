@@ -28,6 +28,7 @@ from pennledger.analytics import (
     rank_receipt_matches,
     threshold_1099_cents,
 )
+from pennledger.demo import DemoSeedConflictError, seed_demo_business
 from pennledger.exports import build_cpa_markdown, build_cpa_pdf, export_transactions_csv
 from pennledger.ledger import LedgerStore
 from pennledger.mercury_client import MercuryClient, MercuryReadOnlyError, parse_bank_csv
@@ -278,6 +279,13 @@ def create_app(
             "watch_1099": watch_1099,
             "threshold_1099_cents": threshold_1099_cents(year),
         }
+
+    @app.post("/api/demo/seed")
+    def demo_seed() -> dict[str, Any]:
+        try:
+            return seed_demo_business(store)
+        except DemoSeedConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/mercury/sync")
     def sync_mercury(body: MercurySyncRequest) -> dict[str, Any]:

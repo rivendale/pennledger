@@ -441,6 +441,21 @@
       }
     });
 
+    const loadDemoBtn = document.getElementById("loadDemoBtn");
+    if (loadDemoBtn) {
+      loadDemoBtn.addEventListener("click", async () => {
+        try {
+          const res = await api("/api/demo/seed", { method: "POST" });
+          await Promise.all([loadOverview(), loadTransactions(), loadRules()]);
+          showBanner(
+            `Loaded sample business (${res.business_name}): ${res.inserted} new, ${res.updated} updated transactions, ${res.rules_seeded} auto-tag rules.`
+          );
+        } catch (err) {
+          showBanner(err.message, true);
+        }
+      });
+    }
+
     const csvFmtSel = document.getElementById("csvBankFormat");
     const csvInvChk = document.getElementById("csvInvertSign");
     if (csvFmtSel && csvInvChk) {
